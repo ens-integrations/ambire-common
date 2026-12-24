@@ -296,7 +296,7 @@ export type GetEnsExpiryParams = {
   /** The name, e.g. `name.eth`, `sub.name.eth`, `name.com`. */
   name: string
   /**
-   * Force a specific source contract.
+   * Force a specific ENSv1 source contract, for a name that isn't registered in ENSv2.
    * Omit to let the name shape decide (.eth 2LD -> registrar, else -> nameWrapper).
    */
   contract?: 'registrar' | 'nameWrapper'
@@ -306,7 +306,9 @@ export type GetEnsExpiryParams = {
 
 /**
  * Returns the expiry of an ENS name.
- * Does two things depending on the name:
+ * A name registered in or migrated to ENSv2 is read from its ENSv2 registry: a `.eth` 2LD has a
+ * 28-day grace period there, and the other names have none.
+ * For the rest, it does two things depending on the name:
  *   - `.eth` 2LD (e.g. `name.eth`): read from the .eth BaseRegistrar, which gives the true
  *     registration expiry plus a separate GRACE_PERIOD. This holds whether or not the 2LD is wrapped.
  *   - everything else (subnames like `sub.name.eth`, wrapped DNS names like `name.com`): read from
@@ -333,7 +335,9 @@ async function getEnsExpiry(
     useRegistrar,
     baseRegistrar,
     nameWrapper,
-    id
+    id,
+    ENS_UNIVERSAL_RESOLVER,
+    labels
   ])) as { expiry: bigint; gracePeriod: bigint; blockTimestamp: bigint }
 
   if (expiry === 0n) return null
