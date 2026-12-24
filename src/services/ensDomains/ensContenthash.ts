@@ -21,7 +21,7 @@ export const ENS_REGISTRY_DEPLOYMENT_BLOCK = 9380380
  * The block the ENS universal resolver was deployed at. From there on the records are read through
  * it, as the registry above has no up-to-date records of the names in ENSv2.
  */
-export const ENS_UNIVERSAL_RESOLVER_DEPLOYMENT_BLOCK = 23085565
+export const ENS_UNIVERSAL_RESOLVER_DEPLOYMENT_BLOCK = 23085558
 
 /**
  * Gateways that serve the website an ENS name points to under `<name>.<gateway suffix>`,

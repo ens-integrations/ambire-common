@@ -207,6 +207,14 @@ describe('getEnsExpiry', () => {
     expectFreshTimestamp(result!.updatedAt)
   })
 
+  it('returns the ENSv2 expiry without a grace period for a subname registered in ENSv2', async () => {
+    const result = await getEnsExpiry(ethereumProvider, { name: 'ur.integration-tests.eth' })
+
+    expect(result).not.toBeNull()
+    expect(result!.gracePeriodEndsAt).toBe(result!.expiresAt)
+    expectFreshTimestamp(result!.updatedAt)
+  })
+
   it('returns null for a subname that is not wrapped', async () => {
     // No expiry
     expect(await getEnsExpiry(ethereumProvider, { name: 'test.offchaindemo.eth' })).toBeNull()
