@@ -5,16 +5,23 @@ import {
   Hex,
   namehash,
   parseAbi,
+  toHex,
   zeroAddress
 } from 'viem'
-import { normalize } from 'viem/ens'
+import { normalize, packetToBytes } from 'viem/ens'
 
 import { RPCProvider } from '../../interfaces/provider'
+import { ENS_UNIVERSAL_RESOLVER } from './ensDomains'
 
 /** ENS registry (with fallback to the pre-2020 one), the same address on mainnet since its deployment. */
 export const ENS_REGISTRY = '0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e'
 /** The block the ENS registry was deployed at - there is no record to look for before it. */
 export const ENS_REGISTRY_DEPLOYMENT_BLOCK = 9380380
+/**
+ * The block the ENS universal resolver was deployed at. From there on the records are read through
+ * it, as the registry above has no up-to-date records of the names in ENSv2.
+ */
+export const ENS_UNIVERSAL_RESOLVER_DEPLOYMENT_BLOCK = 23085558
 
 /**
  * Gateways that serve the website an ENS name points to under `<name>.<gateway suffix>`,
@@ -38,6 +45,7 @@ const SEARCH_PRECISION_IN_BLOCKS = 32
 const SEARCH_POINTS_PER_STEP = 7
 
 const ensAbi = parseAbi([
+  'function resolve(bytes name, bytes data) view returns (bytes result, address resolver)',
   'function resolver(bytes32 node) view returns (address)',
   'function contenthash(bytes32 node) view returns (bytes)'
 ])
@@ -89,12 +97,51 @@ const callAtBlock = async (
   }
 }
 
-/** Reads the contenthash `node` pointed to at `blockNumber`, `0x` if it had none. */
+const decodeContenthash = (data: Hex | null): Hex => {
+  if (!data || data === EMPTY_CONTENTHASH) return EMPTY_CONTENTHASH
+
+  return decodeFunctionResult({
+    abi: ensAbi,
+    functionName: 'contenthash',
+    data
+  }).toLowerCase() as Hex
+}
+
+/** Reads the contenthash `name` (normalized) pointed to at `blockNumber`, `0x` if it had none. */
 const getContenthashAtBlock = async (
   provider: RPCProvider,
-  node: Hex,
+  name: string,
   blockNumber: number
 ): Promise<Hex> => {
+  const node = namehash(name)
+  const contenthashCall = encodeFunctionData({
+    abi: ensAbi,
+    functionName: 'contenthash',
+    args: [node]
+  })
+
+  if (blockNumber >= ENS_UNIVERSAL_RESOLVER_DEPLOYMENT_BLOCK) {
+    const resolveResult = await callAtBlock(
+      provider,
+      ENS_UNIVERSAL_RESOLVER,
+      encodeFunctionData({
+        abi: ensAbi,
+        functionName: 'resolve',
+        args: [toHex(packetToBytes(name)), contenthashCall]
+      }),
+      blockNumber
+    )
+    if (!resolveResult || resolveResult === '0x') return EMPTY_CONTENTHASH
+
+    const [contenthashResult] = decodeFunctionResult({
+      abi: ensAbi,
+      functionName: 'resolve',
+      data: resolveResult
+    })
+
+    return decodeContenthash(contenthashResult)
+  }
+
   // The resolver is read at the same block too, as the owner may have switched resolvers
   const resolverResult = await callAtBlock(
     provider,
@@ -111,19 +158,7 @@ const getContenthashAtBlock = async (
   })
   if (resolver === zeroAddress) return EMPTY_CONTENTHASH
 
-  const contenthashResult = await callAtBlock(
-    provider,
-    resolver,
-    encodeFunctionData({ abi: ensAbi, functionName: 'contenthash', args: [node] }),
-    blockNumber
-  )
-  if (!contenthashResult || contenthashResult === EMPTY_CONTENTHASH) return EMPTY_CONTENTHASH
-
-  return decodeFunctionResult({
-    abi: ensAbi,
-    functionName: 'contenthash',
-    data: contenthashResult
-  }).toLowerCase() as Hex
+  return decodeContenthash(await callAtBlock(provider, resolver, contenthashCall, blockNumber))
 }
 
 /**
@@ -133,13 +168,13 @@ const getContenthashAtBlock = async (
  */
 const findFirstChangedBlock = async (
   provider: RPCProvider,
-  node: Hex,
+  name: string,
   currentContenthash: Hex,
   blocks: number[],
   initialUnchangedBlock: number
 ) => {
   const contenthashes = await Promise.all(
-    blocks.map((block) => getContenthashAtBlock(provider, node, block))
+    blocks.map((block) => getContenthashAtBlock(provider, name, block))
   )
 
   let unchangedBlock = initialUnchangedBlock
@@ -225,10 +260,10 @@ export async function getEnsWebsiteContentUpdate(
     signal
   }: { previousUpdate?: EnsWebsiteContentUpdate | null; signal?: AbortSignal | null } = {}
 ): Promise<EnsWebsiteContentUpdate | null> {
-  const node = namehash(normalize(ensName))
+  const name = normalize(ensName)
   const latestBlock = await provider.getBlockNumber()
   throwIfAborted(signal)
-  const currentContenthash = await getContenthashAtBlock(provider, node, latestBlock)
+  const currentContenthash = await getContenthashAtBlock(provider, name, latestBlock)
   throwIfAborted(signal)
 
   if (!currentContenthash.startsWith(IPFS_CONTENTHASH_PREFIX)) return null
@@ -242,7 +277,7 @@ export async function getEnsWebsiteContentUpdate(
 
   let { changedBlock, unchangedBlock } = await findFirstChangedBlock(
     provider,
-    node,
+    name,
     currentContenthash,
     getExponentiallyOlderBlocks(latestBlock, oldestBlockToCheck),
     latestBlock
@@ -259,7 +294,7 @@ export async function getEnsWebsiteContentUpdate(
   while (unchangedBlock - changedBlock > SEARCH_PRECISION_IN_BLOCKS) {
     const step = await findFirstChangedBlock(
       provider,
-      node,
+      name,
       currentContenthash,
       getBlocksBetween(changedBlock, unchangedBlock),
       unchangedBlock

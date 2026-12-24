@@ -15,7 +15,13 @@ import { networks } from '../../consts/networks'
 import { RPCProvider } from '../../interfaces/provider'
 import * as deploylessModule from '../../libs/deployless/deployless'
 import * as providerModule from '../provider'
-import { getEnsExpiry, OffchainNameError, resolveENSDomain, reverseLookupEns } from './ensDomains'
+import {
+  ENS_UNIVERSAL_RESOLVER,
+  getEnsExpiry,
+  OffchainNameError,
+  resolveENSDomain,
+  reverseLookupEns
+} from './ensDomains'
 
 const STUB_PROVIDER = {} as RPCProvider
 
@@ -193,6 +199,22 @@ describe('getEnsExpiry', () => {
     expectFreshTimestamp(result!.updatedAt)
   })
 
+  it('returns the ENSv2 expiry + 28-day grace for a .eth name migrated to ENSv2', async () => {
+    const result = await getEnsExpiry(ethereumProvider, { name: 'nick.eth' })
+
+    expect(result).not.toBeNull()
+    expect(result!.gracePeriodEndsAt - result!.expiresAt).toBe(28 * 24 * 60 * 60 * 1000)
+    expectFreshTimestamp(result!.updatedAt)
+  })
+
+  it('returns the ENSv2 expiry without a grace period for a subname registered in ENSv2', async () => {
+    const result = await getEnsExpiry(ethereumProvider, { name: 'ur.integration-tests.eth' })
+
+    expect(result).not.toBeNull()
+    expect(result!.gracePeriodEndsAt).toBe(result!.expiresAt)
+    expectFreshTimestamp(result!.updatedAt)
+  })
+
   it('returns null for a subname that is not wrapped', async () => {
     // No expiry
     expect(await getEnsExpiry(ethereumProvider, { name: 'test.offchaindemo.eth' })).toBeNull()
@@ -218,8 +240,9 @@ describe('getEnsExpiry', () => {
   }
 
   const argsOf = (callMock: ReturnType<typeof mockGetExpiry>) => {
-    const [useRegistrar, baseRegistrar, nameWrapper, id] = callMock.mock.calls[0]![1]
-    return { useRegistrar, baseRegistrar, nameWrapper, id }
+    const [useRegistrar, baseRegistrar, nameWrapper, id, universalResolver, labels] =
+      callMock.mock.calls[0]![1]
+    return { useRegistrar, baseRegistrar, nameWrapper, id, universalResolver, labels }
   }
 
   it('returns expiry (ms) and grace-period end for a registered .eth 2LD via the registrar', async () => {
@@ -302,9 +325,12 @@ describe('getEnsExpiry', () => {
       gracePeriodEndsAt: Number(wrapperExpirySeconds) * 1000,
       updatedAt: Number(BLOCK_TIMESTAMP) * 1000
     })
-    const { useRegistrar, id } = argsOf(callMock)
+    const { useRegistrar, id, universalResolver, labels } = argsOf(callMock)
     expect(useRegistrar).toBe(false)
     expect(id).toBe(BigInt(namehash(normalize('sub.alice.eth'))))
+    // What the ENSv2 registry of the name is found with
+    expect(universalResolver).toBe(ENS_UNIVERSAL_RESOLVER)
+    expect(labels).toEqual(['sub', 'alice', 'eth'])
   })
 
   it('routes a non-.eth name to the NameWrapper', async () => {
@@ -343,10 +369,9 @@ describe('getEnsExpiry', () => {
     expect(await getEnsExpiry(STUB_PROVIDER, { name: 'unwrapped.alice.eth' })).toBeNull()
   })
 
-  // ENS v2 has no grace period: GRACE_PERIOD() returns 0. The name still has a real expiry, so a 0
-  // grace must NOT discard it - it just means the grace window is empty (gracePeriodEndsAt === expiresAt).
-  // Sadly, I couldn't find such a name to test, so we are mocking it
-  it('returns a valid expiry with no grace window when GRACE_PERIOD() is 0 (ENS v2)', async () => {
+  // The name still has a real expiry, so a 0 grace must NOT discard it - it just means the grace
+  // window is empty (gracePeriodEndsAt === expiresAt).
+  it('returns a valid expiry with no grace window when the grace period is 0', async () => {
     const expiresSeconds = BigInt(Math.floor(new Date('2033-05-18T00:00:00Z').getTime() / 1000))
     mockGetExpiry(() => ({
       expiry: expiresSeconds,

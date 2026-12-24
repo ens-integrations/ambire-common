@@ -6,8 +6,10 @@ import {
   namehash,
   parseAbi,
   toFunctionSelector,
+  toHex,
   zeroAddress
 } from 'viem'
+import { packetToBytes } from 'viem/ens'
 
 import { expect } from '@jest/globals'
 
@@ -19,8 +21,10 @@ import {
   getEnsNameFromGatewayUrl,
   getEnsWebsiteContentUpdate
 } from './ensContenthash'
+import { ENS_UNIVERSAL_RESOLVER } from './ensDomains'
 
 const ensAbi = parseAbi([
+  'function resolve(bytes name, bytes data) view returns (bytes result, address resolver)',
   'function resolver(bytes32 node) view returns (address)',
   'function contenthash(bytes32 node) view returns (bytes)'
 ])
@@ -43,17 +47,30 @@ const valueAt = <T>(history: HistoryEntry<T>[], block: number, fallback: T) =>
 
 const getBlockTimestampInSeconds = (block: number) => 1_600_000_000 + block * 12
 
+const makeRevertError = (to: string, data: Hex) =>
+  makeError('execution reverted', 'CALL_EXCEPTION', {
+    action: 'call',
+    data: null,
+    reason: null,
+    transaction: { to, data },
+    invocation: null,
+    revert: null
+  })
+
 /**
- * A provider that answers `resolver()` and `contenthash()` calls as the ENS contracts would have
- * at each block, according to the given history.
+ * A provider that answers `resolver()`, `contenthash()` and the universal resolver's `resolve()`
+ * calls as the ENS contracts would have at each block, according to the given history.
  */
 const createHistoricalProvider = ({
   resolverHistory,
+  registryResolverHistory = resolverHistory,
   contenthashHistory,
   revertingResolvers = [],
   failingBlocks = []
 }: {
   resolverHistory: HistoryEntry<string>[]
+  /** What the ENSv1 registry has, when it differs - it has no resolver for names moved to ENSv2 */
+  registryResolverHistory?: HistoryEntry<string>[]
   contenthashHistory: { [resolver: string]: HistoryEntry<Hex>[] }
   /** Resolvers that revert on `contenthash()`, like old ones without support for it */
   revertingResolvers?: string[]
@@ -80,21 +97,34 @@ const createHistoricalProvider = ({
         return encodeFunctionResult({
           abi: ensAbi,
           functionName: 'resolver',
-          result: valueAt(resolverHistory, blockTag, zeroAddress) as Hex
+          result: valueAt(registryResolverHistory, blockTag, zeroAddress) as Hex
+        })
+      }
+
+      if (to === ENS_UNIVERSAL_RESOLVER) {
+        const { args } = decodeFunctionData({ abi: ensAbi, data })
+        const resolver = valueAt(resolverHistory, blockTag, zeroAddress) as Hex
+        if (
+          args[0] !== toHex(packetToBytes(ENS_NAME)) ||
+          resolver === zeroAddress ||
+          revertingResolvers.includes(resolver)
+        )
+          throw makeRevertError(to, data)
+
+        const contenthash = encodeFunctionResult({
+          abi: ensAbi,
+          functionName: 'contenthash',
+          result: valueAt(contenthashHistory[resolver] || [], blockTag, '0x')
+        })
+        return encodeFunctionResult({
+          abi: ensAbi,
+          functionName: 'resolve',
+          result: [contenthash, resolver]
         })
       }
 
       if (!data.startsWith(CONTENTHASH_SELECTOR)) throw new Error('unexpected call')
-      if (revertingResolvers.includes(to)) {
-        throw makeError('execution reverted', 'CALL_EXCEPTION', {
-          action: 'call',
-          data: null,
-          reason: null,
-          transaction: { to, data },
-          invocation: null,
-          revert: null
-        })
-      }
+      if (revertingResolvers.includes(to)) throw makeRevertError(to, data)
 
       return encodeFunctionResult({
         abi: ensAbi,
@@ -250,6 +280,33 @@ describe('getEnsWebsiteContentUpdate', () => {
     expectUpdatedAround(result?.updatedAt, contentBlock)
   })
 
+  it('finds the content of a name moved to ENSv2, which the ENSv1 registry has no resolver for', async () => {
+    const migrationBlock = LATEST_BLOCK - 7_000
+    const changeBlock = LATEST_BLOCK - 3_000
+    const { provider } = createHistoricalProvider({
+      resolverHistory: [
+        { fromBlock: 10_000_000, value: OLD_RESOLVER },
+        { fromBlock: migrationBlock, value: RESOLVER }
+      ],
+      registryResolverHistory: [
+        { fromBlock: 10_000_000, value: OLD_RESOLVER },
+        { fromBlock: migrationBlock, value: zeroAddress }
+      ],
+      contenthashHistory: {
+        [OLD_RESOLVER]: [{ fromBlock: 10_000_000, value: IPFS_CONTENT_A }],
+        [RESOLVER]: [
+          { fromBlock: migrationBlock, value: IPFS_CONTENT_A },
+          { fromBlock: changeBlock, value: IPFS_CONTENT_B }
+        ]
+      }
+    })
+
+    const result = await getEnsWebsiteContentUpdate(provider, ENS_NAME)
+
+    expect(result?.contenthash).toBe(IPFS_CONTENT_B)
+    expectUpdatedAround(result?.updatedAt, changeBlock)
+  })
+
   it('treats an old resolver that cannot answer as having had no content', async () => {
     const switchBlock = 14_000_000
     const { provider } = createHistoricalProvider({
@@ -285,7 +342,7 @@ describe('getEnsWebsiteContentUpdate', () => {
 
     expect(await getEnsWebsiteContentUpdate(provider, ENS_NAME)).toBeNull()
     // Only the current record is read
-    expect(calls).toHaveLength(2)
+    expect(calls).toHaveLength(1)
   })
 
   it('returns null when the name has no content or no resolver', async () => {
